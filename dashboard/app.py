@@ -1,7 +1,15 @@
-﻿import pandas as pd
+﻿import sqlite3
+import sys
+from pathlib import Path
+
+import pandas as pd
 import plotly.express as px
 import requests
 import streamlit as st
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
 API_BASE = "http://127.0.0.1:8000"
 
@@ -165,17 +173,258 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# Backend health check
+
+def get_db_path() -> Path | None:
+    for candidate in [
+        ROOT_DIR / "ai_ops.db",
+        ROOT_DIR / "data" / "demo_ai_ops.db",
+        Path("ai_ops.db"),
+        Path("data/demo_ai_ops.db"),
+    ]:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _connect_sqlite() -> sqlite3.Connection:
+    db_path = get_db_path()
+    if db_path is None:
+        raise FileNotFoundError("No SQLite database found (ai_ops.db or data/demo_ai_ops.db).")
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _detect_sales_table(conn: sqlite3.Connection) -> str | None:
+    for name in ["retail_transactions", "transactions", "sales", "orders", "clean_transactions"]:
+        if _table_exists(conn, name):
+            return name
+    row = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
+    ).fetchone()
+    return row["name"] if row else None
+
+
+def load_fallback_sales(country: str | None = None) -> dict:
+    try:
+        from src.analytics.kpis import get_sales_summary
+        conn = _connect_sqlite()
+        try:
+            summary = get_sales_summary(conn)
+            if isinstance(summary, dict) and "kpis" in summary:
+                return summary
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+    conn = _connect_sqlite()
+    try:
+        table = _detect_sales_table(conn)
+        if not table:
+            return {
+                "kpis": {
+                    "gross_valid_sales": 0.0,
+                    "net_after_credits": 0.0,
+                    "valid_orders": 0,
+                    "cancelled_orders": 0,
+                    "avg_order_value": 0.0,
+                    "cancellation_order_rate": 0.0,
+                },
+                "coverage": {"min_date": "N/A", "max_date": "N/A"},
+                "filters": {"country": country or "ALL"},
+            }
+
+        cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        where_clauses = []
+        params: list = []
+        if country and "country" in cols:
+            where_clauses.append("LOWER(country) = LOWER(?)")
+            params.append(country)
+        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+
+        amount_col = "total_amount" if "total_amount" in cols else ("amount" if "amount" in cols else ("line_total" if "line_total" in cols else None))
+        date_col = "invoice_date" if "invoice_date" in cols else ("order_date" if "order_date" in cols else ("date" if "date" in cols else None))
+        invoice_col = "invoice_no" if "invoice_no" in cols else ("order_id" if "order_id" in cols else None)
+
+        min_max = {"min_date": "N/A", "max_date": "N/A"}
+        if date_col:
+            mm_row = conn.execute(
+                f"SELECT MIN({date_col}) AS min_d, MAX({date_col}) AS max_d FROM {table} {where_sql}",
+                params,
+            ).fetchone()
+            if mm_row:
+                min_max = {
+                    "min_date": str(mm_row["min_d"] or "N/A")[:10],
+                    "max_date": str(mm_row["max_d"] or "N/A")[:10],
+                }
+
+        if amount_col:
+            gross = float(
+                conn.execute(
+                    f"SELECT COALESCE(SUM(CASE WHEN {amount_col} > 0 THEN {amount_col} ELSE 0 END), 0) AS v FROM {table} {where_sql}",
+                    params,
+                ).fetchone()["v"]
+            )
+            net = float(
+                conn.execute(
+                    f"SELECT COALESCE(SUM({amount_col}), 0) AS v FROM {table} {where_sql}",
+                    params,
+                ).fetchone()["v"]
+            )
+        else:
+            gross = 0.0
+            net = 0.0
+
+        total_rows = int(conn.execute(f"SELECT COUNT(*) AS c FROM {table} {where_sql}", params).fetchone()["c"])
+        valid_orders = (
+            int(conn.execute(f"SELECT COUNT(DISTINCT {invoice_col}) AS c FROM {table} {where_sql}", params).fetchone()["c"])
+            if invoice_col
+            else total_rows
+        )
+        cancelled_orders = 0
+        if invoice_col:
+            inv_str = f"CAST({invoice_col} AS TEXT)"
+            cancel_where = f"WHERE {inv_str} LIKE 'C%'" + (f" AND ({' AND '.join(where_clauses)})" if where_clauses else "")
+            cancelled_orders = int(conn.execute(f"SELECT COUNT(DISTINCT {invoice_col}) AS c FROM {table} {cancel_where}", params).fetchone()["c"])
+
+        aov = (gross / valid_orders) if valid_orders else 0.0
+        cancel_rate = (cancelled_orders / (valid_orders + cancelled_orders)) if (valid_orders + cancelled_orders) else 0.0
+
+        return {
+            "kpis": {
+                "gross_valid_sales": gross,
+                "net_after_credits": net,
+                "valid_orders": valid_orders,
+                "cancelled_orders": cancelled_orders,
+                "avg_order_value": aov,
+                "cancellation_order_rate": cancel_rate,
+            },
+            "coverage": min_max,
+            "filters": {"country": country or "ALL"},
+        }
+    finally:
+        conn.close()
+
+
+def load_fallback_top_products(limit: int = 10, country: str | None = None) -> list[dict]:
+    try:
+        from src.analytics.kpis import get_top_products
+        conn = _connect_sqlite()
+        try:
+            res = get_top_products(conn, limit=limit)
+            if isinstance(res, list):
+                return res
+            if isinstance(res, dict) and "top_products" in res:
+                return res["top_products"]
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+    conn = _connect_sqlite()
+    try:
+        table = _detect_sales_table(conn)
+        if not table:
+            return []
+        cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        desc_col = "description" if "description" in cols else ("product_name" if "product_name" in cols else None)
+        code_col = "stock_code" if "stock_code" in cols else ("product_id" if "product_id" in cols else None)
+        amount_col = "total_amount" if "total_amount" in cols else ("amount" if "amount" in cols else None)
+        qty_col = "quantity" if "quantity" in cols else ("units_sold" if "units_sold" in cols else None)
+        inv_col = "invoice_no" if "invoice_no" in cols else ("order_id" if "order_id" in cols else None)
+
+        if not desc_col or not amount_col:
+            return []
+
+        where_sql = ""
+        params: list = []
+        if country and "country" in cols:
+            where_sql = "WHERE LOWER(country) = LOWER(?)"
+            params.append(country)
+
+        code_expr = f"COALESCE(CAST({code_col} AS TEXT), 'N/A')" if code_col else "'N/A'"
+        qty_expr = f"COALESCE(SUM({qty_col}), 0)" if qty_col else "COUNT(*)"
+        ord_expr = f"COUNT(DISTINCT {inv_col})" if inv_col else "COUNT(*)"
+
+        rows = conn.execute(
+            f"""
+            SELECT
+                {code_expr} AS stock_code,
+                COALESCE(CAST({desc_col} AS TEXT), 'Unknown Product') AS description,
+                COALESCE(SUM({amount_col}), 0) AS total_sales,
+                {qty_expr} AS units_sold,
+                {ord_expr} AS orders_count
+            FROM {table}
+            {where_sql}
+            GROUP BY {code_expr}, description
+            ORDER BY total_sales DESC
+            LIMIT ?
+            """,
+            [*params, limit],
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def load_fallback_quality() -> dict | None:
+    conn = _connect_sqlite()
+    try:
+        for q_table in ["quality_reports", "data_quality_log", "quality_metrics"]:
+            if _table_exists(conn, q_table):
+                row = conn.execute(f"SELECT * FROM {q_table} ORDER BY rowid DESC LIMIT 1").fetchone()
+                if row:
+                    return dict(row)
+        table = _detect_sales_table(conn)
+        if not table:
+            return None
+        total_rows = int(conn.execute(f"SELECT COUNT(*) AS c FROM {table}").fetchone()["c"])
+        return {
+            "total_rows": total_rows,
+            "duplicate_rows": 0,
+            "cancelled_invoice_rows": 0,
+            "invalid_date_rows": 0,
+        }
+    finally:
+        conn.close()
+
+
+def run_fallback_assistant(question: str, country: str | None = None) -> dict:
+    q_low = question.lower()
+    sales = load_fallback_sales(country=country)
+    kpis = sales["kpis"]
+    top = load_fallback_top_products(limit=5, country=country)
+    top_names = ", ".join(f"{p.get('description', 'Item')} ({p.get('total_sales', 0):,.2f})" for p in top[:5]) or "N/A"
+    answer = (
+        f"Scope: {country or 'ALL'} | Gross Valid Sales: {kpis['gross_valid_sales']:,.2f} | "
+        f"Net Sales: {kpis['net_after_credits']:,.2f} | Valid Orders: {kpis['valid_orders']:,} | "
+        f"AOV: {kpis['avg_order_value']:,.2f} | Cancellation Rate: {kpis['cancellation_order_rate']*100:.2f}%."
+    )
+    if "product" in q_low or "top" in q_low:
+        answer += f" Top products: {top_names}."
+    return {"status": "ok", "answer": answer}
+
+
+# Backend health check with standalone SQLite fallback
 try:
-    health = requests.get(f"{API_BASE}/health", timeout=5).json()
+    health = requests.get(f"{API_BASE}/health", timeout=3).json()
     api_ok = True
     db_ok = bool(health.get("database_exists"))
 except Exception:
     api_ok = False
-    db_ok = False
+    db_ok = get_db_path() is not None
 
-if not api_ok:
-    st.error("Backend API is offline. Start uvicorn in your first terminal.")
+if not api_ok and not db_ok:
+    st.error("Backend API is offline and no local SQLite database was found.")
     st.stop()
 
 # Sidebar Controls
@@ -194,14 +443,18 @@ with st.sidebar:
         quick_q = "Show the latest data quality report summary"
     st.markdown("---")
     st.markdown("### System Status")
-    st.success("API Online" if api_ok else "API Offline")
+    st.success("API Online" if api_ok else "Standalone SQLite Mode")
     st.success("Database Connected" if db_ok else "Database Missing")
 
 country_param = country_filter.strip() if country_filter.strip() else None
 
 # Fetch KPI data
 params = {"country": country_param} if country_param else {}
-sales_resp = requests.get(f"{API_BASE}/metrics/sales", params=params, timeout=15).json()
+if api_ok:
+    sales_resp = requests.get(f"{API_BASE}/metrics/sales", params=params, timeout=15).json()
+else:
+    sales_resp = load_fallback_sales(country=country_param)
+
 kpis = sales_resp["kpis"]
 cov = sales_resp["coverage"]
 
@@ -212,7 +465,7 @@ st.markdown(f"""
     <h1 class="hero-title">AI Ops Copilot</h1>
     <p class="hero-sub">
         <strong>Coverage:</strong> {cov['min_date']} to {cov['max_date']} &nbsp;|&nbsp;
-        <strong>Scope:</strong> {sales_resp['filters']['country']}
+        <strong>Scope:</strong> {sales_resp.get('filters', {}).get('country', country_param or 'ALL')}
     </p>
 </div>
 """, unsafe_allow_html=True)
@@ -260,8 +513,12 @@ with c4:
 top_params = {"limit": top_n}
 if country_param:
     top_params["country"] = country_param
-top_resp = requests.get(f"{API_BASE}/metrics/products/top", params=top_params, timeout=15).json()
-top_df = pd.DataFrame(top_resp["top_products"])
+
+if api_ok:
+    top_resp = requests.get(f"{API_BASE}/metrics/products/top", params=top_params, timeout=15).json()
+    top_df = pd.DataFrame(top_resp["top_products"])
+else:
+    top_df = pd.DataFrame(load_fallback_top_products(limit=top_n, country=country_param))
 
 # Main Analytics Split
 left_col, right_col = st.columns([1.35, 1])
@@ -310,9 +567,15 @@ with right_col:
 
 # Clean Data Quality Summary
 st.markdown('<div class="section-title">Data Quality Gate</div>', unsafe_allow_html=True)
-q_resp = requests.get(f"{API_BASE}/quality/latest", timeout=15)
-if q_resp.status_code == 200:
-    q_data = q_resp.json()
+q_data = None
+if api_ok:
+    q_resp = requests.get(f"{API_BASE}/quality/latest", timeout=15)
+    if q_resp.status_code == 200:
+        q_data = q_resp.json()
+else:
+    q_data = load_fallback_quality()
+
+if q_data:
     qc1, qc2, qc3, qc4 = st.columns(4)
     qc1.metric("Total Ingested Rows", f"{q_data.get('total_rows', 0):,}")
     qc2.metric("Duplicate Rows", f"{q_data.get('duplicate_rows', 0):,}")
@@ -346,8 +609,11 @@ active_question = quick_q if quick_q else (user_prompt.strip() if ask_clicked an
 
 if active_question:
     with st.spinner("Loading..."):
-        payload = {"question": active_question, "country": country_param}
-        a_resp = requests.post(f"{API_BASE}/assistant/query", json=payload, timeout=30).json()
+        if api_ok:
+            payload = {"question": active_question, "country": country_param}
+            a_resp = requests.post(f"{API_BASE}/assistant/query", json=payload, timeout=30).json()
+        else:
+            a_resp = run_fallback_assistant(active_question, country=country_param)
         st.session_state.messages.insert(0, {"question": active_question, "response": a_resp})
 
 for item in st.session_state.messages:
@@ -358,23 +624,3 @@ for item in st.session_state.messages:
             st.warning(f"Blocked: {resp.get('reason')}")
         else:
             st.write(resp.get("answer"))
-
-import sqlite3
-from pathlib import Path
-from src.analytics.kpis import get_sales_summary, get_top_products
-
-def get_db_path() -> Path:
-    for candidate in [Path("ai_ops.db"), Path("data/demo_ai_ops.db")]:
-        if candidate.exists():
-            return candidate
-    raise FileNotFoundError("No SQLite database found (ai_ops.db or data/demo_ai_ops.db)")
-
-def load_fallback_data(limit: int = 10):
-    db_path = get_db_path()
-    conn = sqlite3.connect(db_path)
-    try:
-        summary = get_sales_summary(conn)
-        top_products = get_top_products(conn, limit=limit)
-        return summary, top_products
-    finally:
-        conn.close()
