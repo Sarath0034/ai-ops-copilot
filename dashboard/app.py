@@ -399,6 +399,7 @@ def load_fallback_quality() -> dict | None:
         table = _detect_sales_table(conn)
         if not table:
             return None
+        cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
         total_rows = int(conn.execute(f"SELECT COUNT(*) AS c FROM {table}").fetchone()["c"])
         cancelled_lines = (
             int(
@@ -417,7 +418,6 @@ def load_fallback_quality() -> dict | None:
         }
     finally:
         conn.close()
-
 
 def run_fallback_assistant(question: str, country: str | None = None) -> dict:
     q_low = question.lower()
