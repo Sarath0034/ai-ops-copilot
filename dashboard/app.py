@@ -316,20 +316,6 @@ def load_fallback_sales(country: str | None = None) -> dict:
 
 
 def load_fallback_top_products(limit: int = 10, country: str | None = None) -> list[dict]:
-    try:
-        from src.analytics.kpis import get_top_products
-        conn = _connect_sqlite()
-        try:
-            res = get_top_products(conn, limit=limit)
-            if isinstance(res, list):
-                return res
-            if isinstance(res, dict) and "top_products" in res:
-                return res["top_products"]
-        finally:
-            conn.close()
-    except Exception:
-        pass
-
     conn = _connect_sqlite()
     try:
         table = _detect_sales_table(conn)
@@ -338,18 +324,29 @@ def load_fallback_top_products(limit: int = 10, country: str | None = None) -> l
         cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
         desc_col = "description" if "description" in cols else ("product_name" if "product_name" in cols else None)
         code_col = "stock_code" if "stock_code" in cols else ("product_id" if "product_id" in cols else None)
-        amount_col = "total_amount" if "total_amount" in cols else ("amount" if "amount" in cols else None)
+        amount_col = (
+            "line_total"
+            if "line_total" in cols
+            else ("total_amount" if "total_amount" in cols else ("amount" if "amount" in cols else None))
+        )
         qty_col = "quantity" if "quantity" in cols else ("units_sold" if "units_sold" in cols else None)
-        inv_col = "invoice_no" if "invoice_no" in cols else ("order_id" if "order_id" in cols else None)
+        inv_col = (
+            "invoice"
+            if "invoice" in cols
+            else ("invoice_no" if "invoice_no" in cols else ("order_id" if "order_id" in cols else None))
+        )
 
         if not desc_col or not amount_col:
             return []
 
-        where_sql = ""
+        where_clauses = []
         params: list = []
+        if "is_valid_line" in cols:
+            where_clauses.append("COALESCE(is_valid_line, 1) = 1")
         if country and "country" in cols:
-            where_sql = "WHERE LOWER(country) = LOWER(?)"
+            where_clauses.append("LOWER(country) = LOWER(?)")
             params.append(country)
+        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 
         code_expr = f"COALESCE(CAST({code_col} AS TEXT), 'N/A')" if code_col else "'N/A'"
         qty_expr = f"COALESCE(SUM({qty_col}), 0)" if qty_col else "COUNT(*)"
@@ -374,7 +371,6 @@ def load_fallback_top_products(limit: int = 10, country: str | None = None) -> l
         return [dict(r) for r in rows]
     finally:
         conn.close()
-
 
 def load_fallback_quality() -> dict | None:
     conn = _connect_sqlite()
