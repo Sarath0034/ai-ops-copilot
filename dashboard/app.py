@@ -401,8 +401,11 @@ def load_fallback_quality() -> dict | None:
             return None
         total_rows = int(conn.execute(f"SELECT COUNT(*) AS c FROM {table}").fetchone()["c"])
         cancelled_lines = (
-            int(conn.execute(f"SELECT COUNT(*) AS c FROM {table} WHERE COALESCE(is_cancelled, 0) = 1").fetchone()["c"])
-            cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            int(
+                conn.execute(
+                    f"SELECT COUNT(*) AS c FROM {table} WHERE COALESCE(is_cancelled, 0) = 1"
+                ).fetchone()["c"]
+            )
             if "is_cancelled" in cols
             else 0
         )
