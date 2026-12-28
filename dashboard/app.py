@@ -291,13 +291,29 @@ def load_fallback_sales(country: str | None = None) -> dict:
             else total_rows
         )
         cancelled_orders = 0
-        if invoice_col:
+        if "is_cancelled" in cols:
+            c_where = ["COALESCE(is_cancelled, 0) = 1"]
+            c_params: list = []
+            if country and "country" in cols:
+                c_where.append("LOWER(country) = LOWER(?)")
+                c_params.append(country)
+            c_sql = f"WHERE {' AND '.join(c_where)}"
+            if invoice_col:
+                cancelled_orders = int(
+                    conn.execute(f"SELECT COUNT(DISTINCT {invoice_col}) AS c FROM {table} {c_sql}", c_params).fetchone()["c"]
+                )
+            else:
+                cancelled_orders = int(
+                    conn.execute(f"SELECT COUNT(*) AS c FROM {table} {c_sql}", c_params).fetchone()["c"]
+                )
+        elif invoice_col:
             inv_str = f"CAST({invoice_col} AS TEXT)"
             cancel_where = f"WHERE {inv_str} LIKE 'C%'" + (f" AND ({' AND '.join(where_clauses)})" if where_clauses else "")
             cancelled_orders = int(conn.execute(f"SELECT COUNT(DISTINCT {invoice_col}) AS c FROM {table} {cancel_where}", params).fetchone()["c"])
 
         aov = (gross / valid_orders) if valid_orders else 0.0
-        cancel_rate = (cancelled_orders / (valid_orders + cancelled_orders)) if (valid_orders + cancelled_orders) else 0.0
+        total_orders_denom = valid_orders + cancelled_orders
+        cancel_rate = (cancelled_orders / total_orders_denom) if total_orders_denom else 0.0
 
         return {
             "kpis": {
@@ -384,10 +400,15 @@ def load_fallback_quality() -> dict | None:
         if not table:
             return None
         total_rows = int(conn.execute(f"SELECT COUNT(*) AS c FROM {table}").fetchone()["c"])
+        cancelled_lines = (
+            int(conn.execute(f"SELECT COUNT(*) AS c FROM {table} WHERE COALESCE(is_cancelled, 0) = 1").fetchone()["c"])
+            if "is_cancelled" in cols
+            else 0
+        )
         return {
             "total_rows": total_rows,
             "duplicate_rows": 0,
-            "cancelled_invoice_rows": 0,
+            "cancelled_invoice_rows": cancelled_lines,
             "invalid_date_rows": 0,
         }
     finally:
