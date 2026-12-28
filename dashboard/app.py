@@ -359,3 +359,22 @@ for item in st.session_state.messages:
         else:
             st.write(resp.get("answer"))
 
+import sqlite3
+from pathlib import Path
+from src.analytics.kpis import get_sales_summary, get_top_products
+
+def get_db_path() -> Path:
+    for candidate in [Path("ai_ops.db"), Path("data/demo_ai_ops.db")]:
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError("No SQLite database found (ai_ops.db or data/demo_ai_ops.db)")
+
+def load_fallback_data(limit: int = 10):
+    db_path = get_db_path()
+    conn = sqlite3.connect(db_path)
+    try:
+        summary = get_sales_summary(conn)
+        top_products = get_top_products(conn, limit=limit)
+        return summary, top_products
+    finally:
+        conn.close()
