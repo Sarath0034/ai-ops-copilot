@@ -628,20 +628,76 @@ with col_btn2:
 
 active_question = quick_q if quick_q else (user_prompt.strip() if ask_clicked and user_prompt.strip() else None)
 
+from src.agent.sql_agent import run_autonomous_sql_agent
+
 if active_question:
-    with st.spinner("Loading..."):
-        if api_ok:
+    with st.spinner("Running SQL Agent..."):
+        db_file = get_db_path()
+        agent_res = None
+        if db_file is not None:
+            candidate = run_autonomous_sql_agent(
+                question=active_question,
+                db_path=db_file,
+                country=country_param,
+                max_retries=2,
+            )
+            if candidate.get("status") in {"ok", "error"}:
+                agent_res = candidate
+
+        if agent_res is not None:
+            st.session_state.messages.insert(0, {"question": active_question, "agent": agent_res})
+        elif api_ok:
             payload = {"question": active_question, "country": country_param}
             a_resp = requests.post(f"{API_BASE}/assistant/query", json=payload, timeout=30).json()
+            st.session_state.messages.insert(0, {"question": active_question, "response": a_resp})
         else:
             a_resp = run_fallback_assistant(active_question, country=country_param)
-        st.session_state.messages.insert(0, {"question": active_question, "response": a_resp})
+            st.session_state.messages.insert(0, {"question": active_question, "response": a_resp})
 
 for item in st.session_state.messages:
-    resp = item["response"]
     with st.container(border=True):
         st.markdown(f"**You:** {item['question']}")
-        if resp.get("status") == "refused":
-            st.warning(f"Blocked: {resp.get('reason')}")
+        if "agent" in item:
+            ag = item["agent"]
+            if ag.get("status") == "error":
+                st.warning(ag.get("summary") or ag.get("error"))
+                if ag.get("sql"):
+                    st.code(ag["sql"], language="sql")
+            else:
+                tab1, tab2, tab3 = st.tabs(["Executive Summary", "Generated SQL", "Data & Chart"])
+                with tab1:
+                    st.markdown(ag.get("summary", ""))
+                    st.caption(f"Self-healing attempts: {ag.get('attempts', 1)}")
+                with tab2:
+                    st.code(ag.get("sql", ""), language="sql")
+                with tab3:
+                    res_df = ag.get("df")
+                    if isinstance(res_df, pd.DataFrame) and not res_df.empty:
+                        st.dataframe(res_df, use_container_width=True, hide_index=True)
+                        num_cols = res_df.select_dtypes(include="number").columns.tolist()
+                        cat_cols = [c for c in res_df.columns if c not in num_cols]
+                        if cat_cols and num_cols and len(res_df) <= 25:
+                            chart_fig = px.bar(
+                                res_df,
+                                x=num_cols[0],
+                                y=cat_cols[0],
+                                orientation="h",
+                                color=num_cols[0],
+                                color_continuous_scale=["#3b82f6", "#6366f1", "#a855f7"],
+                            )
+                            chart_fig.update_layout(
+                                paper_bgcolor="rgba(22, 27, 34, 0.72)",
+                                plot_bgcolor="rgba(0, 0, 0, 0)",
+                                font=dict(color="#e2e8f0"),
+                                height=320,
+                                margin=dict(l=10, r=20, t=20, b=20),
+                            )
+                            st.plotly_chart(chart_fig, use_container_width=True)
+                    else:
+                        st.info("Query returned no rows.")
         else:
-            st.write(resp.get("answer"))
+            resp = item["response"]
+            if resp.get("status") == "refused":
+                st.warning(f"Blocked: {resp.get('reason')}")
+            else:
+                st.write(resp.get("answer"))
